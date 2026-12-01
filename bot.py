@@ -137,7 +137,7 @@ DEFAULT_SETTINGS = {
     "referral_reward": "1",
     "referral_reward_enabled": "1",
     "leaderboard_enabled": "1",
-    "support_username": "duifioookn2",
+    "support_username": "Duifioookn2",
     "force_join": "1",
     "maintenance": "0",
     "referral_milestones": json.dumps([
@@ -241,6 +241,43 @@ async def flood_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             except TelegramError:
                 pass
         raise ApplicationHandlerStop
+
+    await _enforce_callback_force_join(update, context)
+
+
+def _resume_from_callback(data: str) -> dict | None:
+    try:
+        parts = data.split(":")
+        if parts[0] == "buy" and parts[1] in ("view", "buy", "redeliver") and len(parts) >= 3:
+            return {"type": "product", "product_id": int(parts[2])}
+        if parts[0] == "buy" and parts[1] == "cat" and len(parts) >= 3:
+            return {"type": "category", "category": parts[2], "page": int(parts[3]) if len(parts) > 3 else 0}
+        if data == "buy:support":
+            return {"type": "support"}
+    except (IndexError, ValueError):
+        return None
+    return None
+
+
+async def _enforce_callback_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or (query.data or "") == "verify_join":
+        return
+    user = update.effective_user
+    if user is None or await is_admin(user.id):
+        return
+    missing = await check_force_join(context.bot, user.id)
+    if not missing:
+        return
+    resume = _resume_from_callback(query.data or "")
+    if resume:
+        context.user_data["pending_after_join"] = resume
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
+    await send_force_join_prompt(update, missing)
+    raise ApplicationHandlerStop
 
 
 class RateLimiter:
@@ -1345,13 +1382,13 @@ async def _apply_admin_overrides() -> None:
             if admin_id != OWNER_ID:
                 await db.execute("DELETE FROM admins WHERE user_id=?", (admin_id,))
         cur = await db.execute(
-            "SELECT 1 FROM settings WHERE key='force_join_emergency_off_v1'"
+            "SELECT 1 FROM settings WHERE key='force_join_reenabled_v2'"
         )
         if not await cur.fetchone():
-            await db.execute("UPDATE settings SET value='0' WHERE key='force_join'")
+            await db.execute("UPDATE settings SET value='1' WHERE key='force_join'")
             await db.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES "
-                "('force_join_emergency_off_v1', '1')"
+                "('force_join_reenabled_v2', '1')"
             )
         await db.commit()
 
@@ -1988,16 +2025,31 @@ async def cb_verify_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await query.answer("✅ Verified!")
     await ensure_user(user.id, user.username, user.first_name)
     await maybe_process_referral(context.bot, user.id)
-    pending_pid = context.user_data.pop("pending_product_start", None)
-    if pending_pid:
-        product = await _get_product(int(pending_pid))
-        if product and product["is_active"]:
-            await _send_product_dashboard(update, product)
-            try:
-                await query.message.delete()
-            except BadRequest:
-                pass
-            return
+    pending = context.user_data.pop("pending_after_join", None)
+    legacy_pid = context.user_data.pop("pending_product_start", None)
+    if legacy_pid and not pending:
+        pending = {"type": "product", "product_id": int(legacy_pid)}
+    handled = False
+    if pending:
+        kind = pending.get("type")
+        if kind == "product":
+            product = await _get_product(int(pending.get("product_id", 0)))
+            if product and product["is_active"]:
+                await _send_product_dashboard(update, product)
+                handled = True
+        elif kind == "category":
+            handled = await _send_product_list(
+                update, pending.get("category", "bot"), int(pending.get("page", 0))
+            )
+        elif kind == "support":
+            await _send_support_page(update)
+            handled = True
+    if handled:
+        try:
+            await query.message.delete()
+        except BadRequest:
+            pass
+        return
     try:
         await query.message.delete()
     except BadRequest:
@@ -2071,25 +2123,47 @@ async def cmd_product_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.effective_message.reply_text(chunk, parse_mode=ParseMode.HTML)
 
 
-async def handle_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await guard_user(update, context):
-        return
-    support_username = (await get_setting("support_username", "duifioookn2") or "").lstrip("@")
+async def _support_contact() -> tuple[str, str]:
+    raw = (await get_setting("support_username", "Duifioookn2") or "").strip()
+    if raw.startswith(("https://", "http://")):
+        url = raw
+        handle = raw.rstrip("/").rsplit("/", 1)[-1]
+        if handle.lower() == "duifioookn2":
+            handle = "Duifioookn2"
+            url = f"tg://user?id={OWNER_ID}"
+    elif raw.startswith("tg://"):
+        url = raw
+        handle = ""
+    else:
+        handle = raw.lstrip("@").strip()
+        if handle.lower() == "duifioookn2":
+            handle = "Duifioookn2"
+            url = f"tg://user?id={OWNER_ID}"
+        else:
+            url = f"https://t.me/{handle}" if handle else f"tg://user?id={OWNER_ID}"
+    display = f"@{handle}" if handle else "Owner"
+    return display, url
+
+
+async def _send_support_page(update: Update) -> None:
+    display, url = await _support_contact()
     text = (
         "💬 <b>Support</b>\n\n"
         "Tap the button below to contact the owner directly.\n\n"
-        f"👤 <b>Contact Owner:</b> @{html.escape(support_username or 'owner')}"
+        f"👤 <b>Contact Owner:</b> {html.escape(display)}"
     )
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "💬 Contact Owner",
-            url=f"https://t.me/{support_username or 'owner'}",
-            style="success",
-        )]
+        [InlineKeyboardButton("💬 Contact Owner", url=url, style="success")]
     ])
     await update.effective_message.reply_text(
         text, parse_mode=ParseMode.HTML, reply_markup=kb
     )
+
+
+async def handle_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard_user(update, context):
+        return
+    await _send_support_page(update)
 
 
 
@@ -2402,8 +2476,9 @@ async def send_wallet_view(update: Update, context: ContextTypes.DEFAULT_TYPE, e
         f"💱 <b>1 Coin = ₹1</b>\n"
         f"{DIVIDER}"
     )
+    owner_display, owner_url = await _support_contact()
     buttons = [
-        [InlineKeyboardButton("💬 Buy Coins via Owner", url="https://t.me/duifioookn2", style="success")],
+        [InlineKeyboardButton("💬 Buy Coins via Owner", url=owner_url, style="success")],
         [InlineKeyboardButton("📜 Transactions", callback_data="wallet:tx:0", style="primary")],
     ]
     kb = InlineKeyboardMarkup(buttons)
@@ -3142,11 +3217,7 @@ async def cb_buy_category(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await render_product_list(update, category, page)
 
 
-async def render_product_list(update: Update, category: str, page: int) -> None:
-    query = update.callback_query
-    if category not in PRODUCT_CATEGORIES:
-        await query.answer("❌ Invalid category.", show_alert=True)
-        return
+async def _product_list_payload(category: str, page: int):
     page = max(0, page)
     per_page = PRODUCTS_PER_PAGE
     async with db_conn() as db:
@@ -3184,7 +3255,23 @@ async def render_product_list(update: Update, category: str, page: int) -> None:
             text += f"\n<i>Page {page + 1}/{total_pages}</i>"
         kb_rows.append([InlineKeyboardButton("⬅ Back", callback_data="buy:home", style="primary")])
         kb = InlineKeyboardMarkup(kb_rows)
+    return text, kb
 
+
+async def _send_product_list(update: Update, category: str, page: int) -> bool:
+    if category not in PRODUCT_CATEGORIES:
+        return False
+    text, kb = await _product_list_payload(category, page)
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    return True
+
+
+async def render_product_list(update: Update, category: str, page: int) -> None:
+    query = update.callback_query
+    if category not in PRODUCT_CATEGORIES:
+        await query.answer("❌ Invalid category.", show_alert=True)
+        return
+    text, kb = await _product_list_payload(category, page)
     try:
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     except BadRequest:
@@ -3598,11 +3685,7 @@ async def cb_product_redeliver(update: Update, context: ContextTypes.DEFAULT_TYP
 async def cb_buy_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    support_username = await get_setting("support_username", "duifioookn2")
-    await query.message.reply_text(
-        "💬 <b>Support</b>\n\n" f"👤 Contact: @{html.escape(support_username)}",
-        parse_mode=ParseMode.HTML,
-    )
+    await _send_support_page(update)
 
 
 async def handle_buy_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
