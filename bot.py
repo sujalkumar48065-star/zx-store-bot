@@ -4055,12 +4055,10 @@ def _attachment_collector_kb(draft: dict) -> InlineKeyboardMarkup:
     rows = []
     if items:
         if draft.get("edit_pid"):
-            rows.append([InlineKeyboardButton("✅ Publish Active", callback_data="pm:att:publish:active", style="success")])
-            rows.append([InlineKeyboardButton("📌 Publish Inactive", callback_data="pm:att:publish:inactive", style="primary")])
+            rows.append([InlineKeyboardButton("✅ Save Attachments", callback_data="pm:att:publish:active", style="success")])
         else:
             rows.append([InlineKeyboardButton("✅ Publish", callback_data="pm:att:publish:active", style="success"),
                          InlineKeyboardButton("📣 Publish with Alert", callback_data="pm:att:publish:alert", style="primary")])
-            rows.append([InlineKeyboardButton("📌 Publish Inactive", callback_data="pm:att:publish:inactive", style="primary")])
         rows.append([InlineKeyboardButton("🗑 Clear All", callback_data="pm:att:clear", style="danger")])
     else:
         rows.append([InlineKeyboardButton("⏭ Skip Attachments", callback_data="pm:skip:file", style="primary")])
