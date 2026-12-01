@@ -1717,6 +1717,7 @@ async def send_force_join_prompt(update: Update, missing: list[dict]) -> None:
 (RM_CODE, RM_COINS, RM_LIMIT, RM_EXPIRY, RM_DELETE) = range(50, 55)
 (BR_CONTENT,) = range(60, 61)
 (ST_VALUE,) = range(70, 71)
+(ST_LOG_CHANNEL,) = range(71, 72)
 (EF_FIELD,) = range(80, 81)
 (WB_IDS, WB_ACTION, WB_AMOUNT) = range(90, 93)
 (GC_AMOUNT,) = range(96, 97)
@@ -1833,10 +1834,28 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not admin:
         missing = await check_force_join(context.bot, user.id)
         if missing:
+            if args and args[0].startswith("product_"):
+                try:
+                    context.user_data["pending_product_start"] = int(args[0].split("_", 1)[1])
+                except (IndexError, ValueError):
+                    pass
             await send_force_join_prompt(update, missing)
             return
 
     await maybe_process_referral(context.bot, user.id)
+
+    if args and args[0].startswith("product_"):
+        try:
+            product_id = int(args[0].split("_", 1)[1])
+        except (IndexError, ValueError):
+            product_id = 0
+        product = await _get_product(product_id) if product_id else None
+        if product and product["is_active"]:
+            await _send_product_dashboard(update, product)
+            return
+        await update.effective_message.reply_text(
+            "❌ This item is no longer available.", parse_mode=ParseMode.HTML
+        )
 
     await show_main_menu(update, context)
 
@@ -1967,12 +1986,22 @@ async def cb_verify_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer("❌ You haven't joined all channels yet.", show_alert=True)
         return
     await query.answer("✅ Verified!")
+    await ensure_user(user.id, user.username, user.first_name)
+    await maybe_process_referral(context.bot, user.id)
+    pending_pid = context.user_data.pop("pending_product_start", None)
+    if pending_pid:
+        product = await _get_product(int(pending_pid))
+        if product and product["is_active"]:
+            await _send_product_dashboard(update, product)
+            try:
+                await query.message.delete()
+            except BadRequest:
+                pass
+            return
     try:
         await query.message.delete()
     except BadRequest:
         pass
-    await ensure_user(user.id, user.username, user.first_name)
-    await maybe_process_referral(context.bot, user.id)
     await show_main_menu(update, context)
 
 
@@ -2045,14 +2074,22 @@ async def cmd_product_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def handle_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await guard_user(update, context):
         return
-    support_username = await get_setting("support_username", "duifioookn2")
+    support_username = (await get_setting("support_username", "duifioookn2") or "").lstrip("@")
     text = (
         "💬 <b>Support</b>\n\n"
-        f"👤 Contact: @{html.escape(support_username)}\n"
-        "🕒 Business Hours: 10:00 AM – 10:00 PM (IST)\n\n"
-        "We usually reply within a few hours."
+        "Tap the button below to contact the owner directly.\n\n"
+        f"👤 <b>Contact Owner:</b> @{html.escape(support_username or 'owner')}"
     )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "💬 Contact Owner",
+            url=f"https://t.me/{support_username or 'owner'}",
+            style="success",
+        )]
+    ])
+    await update.effective_message.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=kb
+    )
 
 
 
@@ -3173,8 +3210,7 @@ async def cb_product_view(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await _render_product_details(update, product, category, page, owned)
 
 
-async def _render_product_details(update: Update, product, category: str, page: int, owned: bool) -> None:
-    query = update.callback_query
+def _product_details_payload(product, category: str, page: int, owned: bool):
     description = html.escape(product["description"] or "")
     price = product["price"]
     price_line = "🟢 <b>FREE</b>" if price == 0 else f"🪙 <b>{price} Coins</b>"
@@ -3194,13 +3230,15 @@ async def _render_product_details(update: Update, product, category: str, page: 
         rows.append([InlineKeyboardButton("⬇ Redeliver", callback_data=f"buy:redeliver:{product['product_id']}", style="success")])
     else:
         rows.append([InlineKeyboardButton("🛒 Buy Now", callback_data=f"buy:buy:{product['product_id']}", style="success")])
-    cat = product["category"]
     rows.append([
-        InlineKeyboardButton("⬅ Back", callback_data=f"buy:cat:{cat}:{page}", style="primary"),
+        InlineKeyboardButton("⬅ Back", callback_data=f"buy:cat:{category}:{page}", style="primary"),
     ])
-    kb = InlineKeyboardMarkup(rows)
+    return text, InlineKeyboardMarkup(rows), product["preview_file_id"]
 
-    preview_id = product["preview_file_id"]
+
+async def _render_product_details(update: Update, product, category: str, page: int, owned: bool) -> None:
+    query = update.callback_query
+    text, kb, preview_id = _product_details_payload(product, category, page, owned)
     if preview_id:
         caption = text if len(text) <= 1000 else text[:980] + "…"
         try:
@@ -3216,6 +3254,29 @@ async def _render_product_details(update: Update, product, category: str, page: 
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     except BadRequest:
         await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def _send_product_dashboard(update: Update, product) -> None:
+    user_id = update.effective_user.id
+    owned = await _user_owns_product(user_id, product["product_id"])
+    text, kb, preview_id = _product_details_payload(
+        product, product["category"], 0, owned
+    )
+    if preview_id:
+        caption = text if len(text) <= 1000 else text[:980] + "…"
+        try:
+            await update.effective_message.reply_photo(
+                photo=preview_id, caption=caption,
+                parse_mode=ParseMode.HTML, reply_markup=kb,
+            )
+            return
+        except TelegramError:
+            pass
+    if len(text) > 3900:
+        text = text[:3800] + "…"
+    await update.effective_message.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=kb
+    )
 
 
 def _row_get(row, key, default=None):
@@ -3993,8 +4054,13 @@ def _attachment_collector_kb(draft: dict) -> InlineKeyboardMarkup:
     items = _draft_attachment_fields(draft)
     rows = []
     if items:
-        rows.append([InlineKeyboardButton("✅ Publish Active", callback_data="pm:att:publish:active", style="success")])
-        rows.append([InlineKeyboardButton("📌 Publish Inactive", callback_data="pm:att:publish:inactive", style="primary")])
+        if draft.get("edit_pid"):
+            rows.append([InlineKeyboardButton("✅ Publish Active", callback_data="pm:att:publish:active", style="success")])
+            rows.append([InlineKeyboardButton("📌 Publish Inactive", callback_data="pm:att:publish:inactive", style="primary")])
+        else:
+            rows.append([InlineKeyboardButton("✅ Publish", callback_data="pm:att:publish:active", style="success"),
+                         InlineKeyboardButton("📣 Publish with Alert", callback_data="pm:att:publish:alert", style="primary")])
+            rows.append([InlineKeyboardButton("📌 Publish Inactive", callback_data="pm:att:publish:inactive", style="primary")])
         rows.append([InlineKeyboardButton("🗑 Clear All", callback_data="pm:att:clear", style="danger")])
     else:
         rows.append([InlineKeyboardButton("⏭ Skip Attachments", callback_data="pm:skip:file", style="primary")])
@@ -4074,7 +4140,46 @@ async def cb_pm_att_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return PR_FILE
 
 
-async def _persist_draft_product(update: Update, context: ContextTypes.DEFAULT_TYPE, draft: dict) -> int:
+async def _send_new_item_alert(bot, product_id: int, draft: dict) -> tuple[bool, str]:
+    raw = (await get_setting("log_channel", "") or "").strip()
+    if not raw:
+        return False, "Log channel Settings me set nahi hai."
+    target = int(raw) if re.match(r"^-?\d+$", raw) else raw
+    try:
+        chat = await bot.get_chat(target)
+        bot_username = (getattr(bot, "username", None) or BOT_USERNAME).lstrip("@")
+        url = f"https://t.me/{bot_username}?start=product_{product_id}"
+        description = (draft.get("description") or "").strip() or "No description provided."
+        if len(description) > 3000:
+            description = description[:2980] + "…"
+        price = int(draft.get("price") or 0)
+        price_line = "🟢 <b>FREE</b>" if price == 0 else f"🪙 <b>{price} Coins</b>"
+        text = (
+            "🆕 <b>NEW ITEM ALERT</b>\n"
+            f"{DIVIDER}\n"
+            f"🧩 <b>{html.escape(draft['name'])}</b>\n"
+            f"📂 Category: <b>{_category_label(draft['category'])}</b>\n"
+            f"{DIVIDER}\n"
+            f"{html.escape(description)}\n"
+            f"{DIVIDER}\n"
+            f"{price_line}"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔎 View Item", url=url, style="success")]
+        ])
+        await bot.send_message(
+            chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb
+        )
+        return True, ""
+    except (TelegramError, ValueError) as exc:
+        log.warning("New item alert failed: %s", exc)
+        return False, str(exc)
+
+
+async def _persist_draft_product(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, draft: dict,
+    send_alert: bool = False,
+) -> int:
     query = update.callback_query
     items = await _prepare_attachments_for_save(context.bot, draft)
     serialized = json.dumps(items, ensure_ascii=False)
@@ -4134,12 +4239,22 @@ async def _persist_draft_product(update: Update, context: ContextTypes.DEFAULT_T
     context.user_data.pop("pm_draft", None)
     if query:
         await query.answer("✅ Saved")
+    alert_note = ""
+    if send_alert:
+        if pid:
+            alert_note = "\n\n📣 Edit ke liye alert post nahi kiya gaya."
+        else:
+            alert_ok, alert_error = await _send_new_item_alert(context.bot, saved_pid, draft)
+            if alert_ok:
+                alert_note = "\n\n📣 Alert channel me post ho gaya."
+            else:
+                alert_note = f"\n\n⚠️ Alert post nahi hua: {html.escape(alert_error)}"
     action = "Updated" if pid else "Added"
     await update.effective_message.reply_text(
         f"✅ <b>Product {action}!</b>\n\n🆔 ID: <code>{saved_pid}</code>\n"
         f"🧩 {html.escape(draft['name'])}\n"
         f"📂 {_category_label(draft['category'])}\n"
-        f"📎 Attachments: <b>{len(items)}</b>",
+        f"📎 Attachments: <b>{len(items)}</b>{alert_note}",
         parse_mode=ParseMode.HTML,
     )
     await log_admin_action(
@@ -4160,8 +4275,11 @@ async def cb_pm_att_publish(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not items and not draft.get("description") and not draft.get("attachment_file_id"):
         await update.callback_query.answer("❌ Send at least one attachment first.", show_alert=True)
         return PR_FILE
-    draft["is_active"] = 1 if update.callback_query.data.endswith("active") else 0
-    return await _persist_draft_product(update, context, draft)
+    action = update.callback_query.data.rsplit(":", 1)[-1]
+    draft["is_active"] = 0 if action == "inactive" else 1
+    return await _persist_draft_product(
+        update, context, draft, send_alert=(action == "alert")
+    )
 
 
 async def conv_pm_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -6800,6 +6918,7 @@ SETTINGS_FIELDS = {
     "support_username": "💬 Support Username",
     "bot_name": "🏷 Bot Name",
     "force_join": "📡 Force Join (1/0)",
+    "log_channel": "📣 Log Channel (username / ID / forward)",
 }
 
 
@@ -6824,6 +6943,17 @@ async def cb_settings_field(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     key = query.data.split(":")[1]
     current = await get_setting(key, "")
     context.user_data["st_key"] = key
+    if key == "log_channel":
+        title = await get_setting("log_channel_title", "")
+        await query.message.reply_text(
+            f"📣 <b>Log Channel</b>\n\n"
+            f"Current: <code>{html.escape(title or current or 'Not set')}</code>\n\n"
+            "Send a public <b>@username</b>, <b>https://t.me/...</b> link, "
+            "<code>-100...</code> ID, or <b>forward any message from the channel</b>.\n"
+            "Bot must be admin in that channel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return ST_LOG_CHANNEL
     await query.message.reply_text(
         f"✏️ Current value of <b>{SETTINGS_FIELDS.get(key, key)}</b>:\n<code>{html.escape(current)}</code>\n\n"
         f"Send the new value:",
@@ -6839,6 +6969,52 @@ async def conv_settings_value(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text("✅ Setting updated successfully.")
     return ConversationHandler.END
 
+
+
+async def conv_settings_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    key = context.user_data.pop("st_key", "log_channel")
+    msg = update.message
+    try:
+        origin = getattr(msg, "forward_origin", None)
+        forwarded_chat = getattr(origin, "chat", None) if origin is not None else None
+        if forwarded_chat is None:
+            forwarded_chat = getattr(msg, "forward_from_chat", None)
+        if forwarded_chat is not None:
+            chat = await context.bot.get_chat(forwarded_chat.id)
+        else:
+            text = (msg.text or "").strip()
+            username, chat_id = _parse_force_chat_text(text)
+            if text.startswith("https://t.me/") and not username and chat_id is None:
+                match = re.match(r"^https?://t\.me/([A-Za-z0-9_]{5,32})/?$", text)
+                username = f"@{match.group(1)}" if match else ""
+            if not username and chat_id is None:
+                await msg.reply_text("❌ Send a valid @username, t.me link, -100... ID, or forward a channel message.")
+                return ST_LOG_CHANNEL
+            chat = await context.bot.get_chat(chat_id if chat_id is not None else username)
+        me = await context.bot.get_me()
+        member = await context.bot.get_chat_member(chat.id, me.id)
+        if _enum_text(member.status) not in ("administrator", "creator"):
+            await msg.reply_text(
+                "❌ Bot must be an admin in the log channel with Post Messages permission.",
+                parse_mode=ParseMode.HTML,
+            )
+            return ST_LOG_CHANNEL
+        await set_setting("log_channel", str(chat.id))
+        await set_setting("log_channel_title", chat.title or str(chat.id))
+        await set_setting("log_channel_username", f"@{chat.username}" if getattr(chat, "username", None) else "")
+        _force_join_cache.clear()
+        await msg.reply_text(
+            f"✅ Log channel set: <b>{html.escape(chat.title or str(chat.id))}</b>\n"
+            f"ID: <code>{chat.id}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return ConversationHandler.END
+    except TelegramError as exc:
+        await msg.reply_text(
+            f"❌ Could not set log channel: {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+        )
+        return ST_LOG_CHANNEL
 
 
 async def handle_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7100,7 +7276,7 @@ def build_application() -> Application:
             ],
             PR_FILE: [
                 MessageHandler(filters.ALL & ~filters.COMMAND, conv_pm_attachments),
-                CallbackQueryHandler(cb_pm_att_publish, pattern=r"^pm:att:publish:(active|inactive)$"),
+                CallbackQueryHandler(cb_pm_att_publish, pattern=r"^pm:att:publish:(active|inactive|alert)$"),
                 CallbackQueryHandler(cb_pm_att_clear, pattern="^pm:att:clear$"),
                 CallbackQueryHandler(cb_pm_skip_file, pattern="^pm:skip:file$"),
                 CallbackQueryHandler(cb_pm_cancel, pattern="^pm:cancel$"),
@@ -7137,7 +7313,7 @@ def build_application() -> Application:
             ],
             PR_FILE: [
                 MessageHandler(filters.ALL & ~filters.COMMAND, conv_pm_attachments),
-                CallbackQueryHandler(cb_pm_att_publish, pattern=r"^pm:att:publish:(active|inactive)$"),
+                CallbackQueryHandler(cb_pm_att_publish, pattern=r"^pm:att:publish:(active|inactive|alert)$"),
                 CallbackQueryHandler(cb_pm_att_clear, pattern="^pm:att:clear$"),
                 CallbackQueryHandler(cb_pm_cancel, pattern="^pm:cancel$"),
             ],
@@ -7308,7 +7484,13 @@ def build_application() -> Application:
 
     settings_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(cb_settings_field, pattern=r"^set:\w+$")],
-        states={ST_VALUE: [MessageHandler(filters.TEXT & ~filters.COMMAND, conv_settings_value)]},
+        states={
+            ST_VALUE: [MessageHandler(filters.TEXT & ~filters.COMMAND, conv_settings_value)],
+            ST_LOG_CHANNEL: [MessageHandler(
+                (filters.TEXT | filters.FORWARDED) & ~filters.COMMAND,
+                conv_settings_channel,
+            )],
+        },
         fallbacks=[CommandHandler("cancel", cmd_cancel)],
         per_message=False,
     )
